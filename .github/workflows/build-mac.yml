@@ -1,0 +1,56 @@
+name: 맥 앱 빌드
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest   # Apple Silicon 빌드 환경
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: 필요한 라이브러리 설치
+        run: python -m pip install -r requirements.txt
+
+      - name: 판별 기능 확인 (빠른 점검)
+        run: |
+          python -c "import telemetry_parser, cv2, numpy; print('ok', cv2.__version__)"
+          python -m steady --help > /dev/null
+
+      - name: Gyroflow 캐시
+        uses: actions/cache@v4
+        with:
+          path: build/gyroflow
+          key: gyroflow-v1.7.1
+
+      - name: 앱 만들기
+        run: ./build_mac.sh
+
+      - name: 앱 실행 점검 (엔진 포함 여부)
+        run: |
+          test -x "dist/Steady.app/Contents/Resources/Gyroflow.app/Contents/MacOS/gyroflow"
+          "dist/Steady.app/Contents/Resources/Gyroflow.app/Contents/MacOS/gyroflow" --help | head -3 || true
+
+      - name: 결과물 올리기
+        uses: actions/upload-artifact@v4
+        with:
+          name: Steady-mac
+          path: release/*.dmg
+          retention-days: 30
+
+      - name: 릴리스에 첨부 (v로 시작하는 태그일 때)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*.dmg
