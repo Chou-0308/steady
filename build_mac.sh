@@ -28,7 +28,7 @@ if [ ! -f build/gyroflow/gyroflow.dmg ]; then
   curl -fL --retry 3 -o build/gyroflow/gyroflow.dmg "$GYROFLOW_DMG_URL"
 fi
 MNT="$(mktemp -d)"
-yes | hdiutil attach build/gyroflow/gyroflow.dmg -nobrowse -noautoopen -mountpoint "$MNT" >/dev/null
+hdiutil attach build/gyroflow/gyroflow.dmg -nobrowse -noautoopen -mountpoint "$MNT" >/dev/null <<< "Y"
 GF_APP="$(find "$MNT" -maxdepth 2 -name '*.app' -type d | head -1)"
 rm -rf "$APP/Contents/Resources/Gyroflow.app"
 ditto "$GF_APP" "$APP/Contents/Resources/Gyroflow.app"
