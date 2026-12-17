@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest   # Apple Silicon 빌드 환경
+    runs-on: macos-15   # Apple Silicon 빌드 환경
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
