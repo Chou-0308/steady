@@ -25,7 +25,7 @@ OUTPUTS = {
 MAX_ZOOM_CAP = 200          # 어떤 경우에도 2배 이상 확대하지 않음
 NO_HEADROOM_ZOOM = 120      # 해상도 여유가 없을 때(4K→4K) 허용하는 확대 한계
 SHUTTER_WARN_ANGLE = 150    # 이 각도 이상(대략 180° 셔터)이면 번짐 안내
-SHUTTER_CHECK_MAX_S = 60     # 이보다 긴 클립은 셔터 확인 생략 (메모리 절약)
+SHUTTER_CHECK_MAX_S = 20     # 이보다 긴 클립은 셔터 확인 생략 (메모리 절약)
 
 CAMERA_NAMES = {
     "ILME-FX6V": "FX6", "ILME-FX6": "FX6", "ILME-FX2": "FX2", "ILME-FX3": "FX3", "ILME-FX30": "FX30",

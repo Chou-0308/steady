@@ -14,12 +14,13 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from . import engine
-from .pipeline import prepare, replan, preview_plan, preview_before_plan
+from .pipeline import prepare, replan
+from .preview import PreviewManager, clear_cache
 from .plan import LEVELS, find_videos
 
 APP_TITLE = "Steady 흔들림 보정"
-VERSION = "0.4"
-PREVIEW_SECONDS = 3.0
+VERSION = "0.5"
+PREVIEW_LENGTHS = [(20.0, "20초"), (10.0, "10초"), (3.0, "3초")]
 
 LEVEL_DESC = {
     1: "잔떨림만 지움. 핸드헬드 느낌 유지 (인터뷰·다큐)",
@@ -55,8 +56,8 @@ class Bus(QObject):
     render_progress = Signal(int, int, int)     # index, done, total
     render_done = Signal(int, object)           # index, result
     batch_done = Signal()
-    preview_ready = Signal(str, str)            # before_path, after_path
-    preview_failed = Signal(str)
+    prev_ready = Signal(str, int, str, str)     # kind, level, key, path
+    prev_state = Signal(str, object, bool)      # text, ready levels, busy
     message = Signal(str)
 
 
@@ -95,9 +96,12 @@ class MainWindow(QMainWindow):
         self.items = {}        # path -> {'info','plan','item','status'}
         self.exe = None
         self.render_holder = None
-        self.preview_holder = None
         self.rendering = False
         self.app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.pm = PreviewManager(self.ensure_engine,
+                                 lambda k, lv, key, p: self.bus.prev_ready.emit(k, lv or 0, key, p),
+                                 lambda t, r, b: self.bus.prev_state.emit(t, r, b))
+        self.pv = {"path": None, "bkey": None, "akeys": {}, "after_level": None}
         self._build()
         self._connect()
 
@@ -138,32 +142,51 @@ class MainWindow(QMainWindow):
         row.addStretch()
         lv.addLayout(row)
 
-        pv = QGroupBox("미리보기 (선택한 파일의 3초 구간)")
+        pv = QGroupBox("실시간 프리뷰")
         pg = QGridLayout(pv)
         self.player_before, self.video_before = self._make_player()
         self.player_after, self.video_after = self._make_player()
-        cap1, cap2 = QLabel("보정 전"), QLabel("보정 후")
-        cap1.setObjectName("videoCaption")
-        cap2.setObjectName("videoCaption")
+        cap1 = QLabel("보정 전")
+        self.cap_after = QLabel("보정 후")
+        for c in (cap1, self.cap_after):
+            c.setObjectName("videoCaption")
         pg.addWidget(cap1, 0, 0)
-        pg.addWidget(cap2, 0, 1)
+        pg.addWidget(self.cap_after, 0, 1)
         pg.addWidget(self.video_before, 1, 0)
         pg.addWidget(self.video_after, 1, 1)
+        prow = QHBoxLayout()
+        prow.addWidget(QLabel("구간"))
+        self.preview_len = QComboBox()
+        for sec, label in PREVIEW_LENGTHS:
+            self.preview_len.addItem(label, sec)
+        prow.addWidget(self.preview_len)
+        prow.addWidget(QLabel("시작 위치"))
         self.preview_slider = QSlider(Qt.Horizontal)
         self.preview_slider.setRange(0, 0)
-        self.preview_time = QLabel("구간: -")
-        self.btn_preview = QPushButton("미리보기 만들기")
-        self.btn_play = QPushButton("▶ 다시 재생")
-        self.btn_play.setEnabled(False)
-        prow = QHBoxLayout()
-        prow.addWidget(QLabel("시작 위치"))
         prow.addWidget(self.preview_slider, 1)
+        self.preview_time = QLabel("-")
         prow.addWidget(self.preview_time)
-        prow.addWidget(self.btn_preview)
-        prow.addWidget(self.btn_play)
         pg.addLayout(prow, 2, 0, 1, 2)
-        self.preview_status = QLabel("")
-        pg.addWidget(self.preview_status, 3, 0, 1, 2)
+        prow2 = QHBoxLayout()
+        self.btn_play = QPushButton("❚❚ 일시정지")
+        self.btn_play.setEnabled(False)
+        self.auto_preview = QCheckBox("자동 프리뷰")
+        self.auto_preview.setChecked(True)
+        self.auto_preview.setToolTip("파일·구간·강도를 바꾸면 바로 프리뷰를 만듭니다")
+        self.btn_preview = QPushButton("프리뷰 만들기")
+        self.level_chips = QLabel("")
+        self.level_chips.setTextFormat(Qt.RichText)
+        prow2.addWidget(self.btn_play)
+        prow2.addWidget(self.auto_preview)
+        prow2.addWidget(self.btn_preview)
+        prow2.addSpacing(12)
+        prow2.addWidget(QLabel("준비된 강도"))
+        prow2.addWidget(self.level_chips)
+        prow2.addStretch()
+        pg.addLayout(prow2, 3, 0, 1, 2)
+        self.preview_status = QLabel("파일을 고르면 프리뷰를 만듭니다. 강도 슬라이더를 움직이면 바로 바뀝니다.")
+        self.preview_status.setStyleSheet("color:#5b6475;")
+        pg.addWidget(self.preview_status, 4, 0, 1, 2)
         lv.addWidget(pv, 3)
         split.addWidget(left)
 
@@ -281,6 +304,7 @@ class MainWindow(QMainWindow):
         w.setStyleSheet("background:#111;")
         p = QMediaPlayer(self)
         p.setVideoOutput(w)
+        p.setLoops(QMediaPlayer.Infinite)
         return p, w
 
     def _connect(self):
@@ -294,9 +318,19 @@ class MainWindow(QMainWindow):
         self.codec.currentIndexChanged.connect(self.on_options_changed)
         self.horizon.toggled.connect(self.on_options_changed)
         self.dest_custom.toggled.connect(self.on_dest_toggled)
-        self.preview_slider.valueChanged.connect(self._update_preview_time)
-        self.btn_preview.clicked.connect(self.make_preview)
-        self.btn_play.clicked.connect(self.play_preview)
+        self.preview_slider.valueChanged.connect(self._on_preview_slider)
+        self.preview_len.currentIndexChanged.connect(self._on_preview_len)
+        self.btn_preview.clicked.connect(lambda: self.request_preview(force=True))
+        self.btn_play.clicked.connect(self.toggle_play)
+        self.player_after.mediaStatusChanged.connect(self._on_after_status)
+        self.preview_debounce = QTimer(self)
+        self.preview_debounce.setSingleShot(True)
+        self.preview_debounce.setInterval(700)
+        self.preview_debounce.timeout.connect(self.request_preview)
+        self.sync_timer = QTimer(self)
+        self.sync_timer.setInterval(400)
+        self.sync_timer.timeout.connect(self._sync_players)
+        self.sync_timer.start()
         self.btn_start.clicked.connect(self.start_batch)
         self.btn_stop.clicked.connect(self.stop_batch)
         self.btn_open.clicked.connect(self.open_results)
@@ -306,8 +340,8 @@ class MainWindow(QMainWindow):
         b.render_progress.connect(self.on_render_progress)
         b.render_done.connect(self.on_render_done)
         b.batch_done.connect(self.on_batch_done)
-        b.preview_ready.connect(self.on_preview_ready)
-        b.preview_failed.connect(self.on_preview_failed)
+        b.prev_ready.connect(self.on_prev_ready, Qt.QueuedConnection)
+        b.prev_state.connect(self.on_prev_state, Qt.QueuedConnection)
         b.message.connect(self.status.setText)
 
     # ---------- 옵션 ----------
@@ -335,6 +369,7 @@ class MainWindow(QMainWindow):
 
     def on_options_changed(self, *_):
         self._update_level_text()
+        self._preview_level_switch()
         o = self.opts()
         for path, d in self.items.items():
             if d.get("info") and d.get("plan"):
@@ -459,24 +494,9 @@ class MainWindow(QMainWindow):
             self.warn_label.show()
         else:
             self.warn_label.hide()
-        dur = info.get("duration_s") or 0
-        if "preview_start" not in d:
-            d["preview_start"] = int(dur * 10 / 3) if dur > PREVIEW_SECONDS * 2 else 0
-        self.preview_slider.blockSignals(True)
-        self.preview_slider.setRange(0, max(0, int((dur - PREVIEW_SECONDS) * 10)))
-        self.preview_slider.setValue(d["preview_start"])
-        self.preview_slider.blockSignals(False)
-        self._update_preview_time()
-
-    def _update_preview_time(self, *_):
-        d = self.items.get(self.current_path() or "")
-        if d is not None and d.get("plan"):
-            d["preview_start"] = self.preview_slider.value()
-        s = self.preview_slider.value() / 10.0
-        if self.preview_slider.maximum() <= 0 and not self.current_path():
-            self.preview_time.setText("구간: -")
-        else:
-            self.preview_time.setText("{} ~ {}".format(_fmt(s), _fmt(s + PREVIEW_SECONDS)))
+        self._setup_preview_slider(d)
+        if self.pv["path"] != p and self.auto_preview.isChecked() and not self.rendering:
+            self.request_preview()
 
     def _update_start_enabled(self):
         ready = any(d.get("plan") and d["plan"]["mode"] != "unsupported" for d in self.items.values())
@@ -493,56 +513,119 @@ class MainWindow(QMainWindow):
             return None
         return self.exe
 
-    # ---------- 미리보기 ----------
-    def make_preview(self):
+    # ---------- 실시간 프리뷰 ----------
+    def preview_seconds(self):
+        return float(self.preview_len.currentData())
+
+    def _setup_preview_slider(self, d):
+        dur = d["info"].get("duration_s") or 0
+        sec = self.preview_seconds()
+        if "preview_start" not in d:
+            d["preview_start"] = int(max(0, dur / 3 - sec / 2) * 10) if dur > sec * 1.5 else 0
+        self.preview_slider.blockSignals(True)
+        self.preview_slider.setRange(0, max(0, int((dur - sec) * 10)))
+        self.preview_slider.setValue(min(d["preview_start"], self.preview_slider.maximum()))
+        self.preview_slider.blockSignals(False)
+        self._update_preview_time()
+
+    def _update_preview_time(self):
+        s = self.preview_slider.value() / 10.0
+        dur = 0
+        d = self.items.get(self.current_path() or "")
+        if d and d.get("info"):
+            dur = d["info"].get("duration_s") or 0
+        self.preview_time.setText("{} ~ {}".format(_fmt(s), _fmt(min(dur, s + self.preview_seconds()) if dur else s + self.preview_seconds())))
+
+    def _on_preview_slider(self, *_):
+        d = self.items.get(self.current_path() or "")
+        if d is not None and d.get("plan"):
+            d["preview_start"] = self.preview_slider.value()
+        self._update_preview_time()
+        if self.auto_preview.isChecked():
+            self.preview_debounce.start()
+
+    def _on_preview_len(self, *_):
+        d = self.items.get(self.current_path() or "")
+        if d and d.get("info"):
+            self._setup_preview_slider(d)
+        if self.auto_preview.isChecked():
+            self.preview_debounce.start()
+
+    def request_preview(self, force=False):
+        if self.rendering:
+            return
         p = self.current_path()
         d = self.items.get(p) if p else None
         if not d or not d.get("plan") or d["plan"]["mode"] == "unsupported":
-            self.preview_status.setText("먼저 판별이 끝난 파일을 선택하세요.")
             return
-        if self.preview_holder:
-            engine.cancel(self.preview_holder)
+        o = self.opts()
         start = self.preview_slider.value() / 10.0
-        before = preview_before_plan(d["plan"], start, PREVIEW_SECONDS)
-        after = preview_plan(d["plan"], start, PREVIEW_SECONDS)
-        self.preview_holder = holder = {}
-        self.btn_preview.setEnabled(False)
-        self.btn_play.setEnabled(False)
-        self.preview_status.setText("미리보기를 만드는 중… (보정 전 → 보정 후)")
-        threading.Thread(target=self._preview_worker, args=(before, after, holder), daemon=True).start()
+        akeys, bkey = self.pm.request(d["info"], d["plan"], o, start, self.preview_seconds(), o["level"])
+        changed = (bkey != self.pv["bkey"])
+        self.pv.update(path=p, bkey=bkey, akeys=akeys)
+        if changed:
+            for pl in (self.player_before, self.player_after):
+                pl.stop()
+                pl.setSource(QUrl())
+            self.pv["after_level"] = None
+            self.cap_after.setText("보정 후")
 
-    def _preview_worker(self, before, after, holder):
-        exe = self.ensure_engine()
-        if not exe:
-            self.bus.preview_failed.emit("보정 엔진을 찾지 못했습니다.")
+    def _preview_level_switch(self):
+        """강도·출력 설정이 바뀜: 만들어 둔 프리뷰가 있으면 즉시 바꾸고, 없으면 새로 만든다."""
+        if self.rendering or not self.pv["path"]:
             return
-        for plan in (before, after):
-            if os.path.exists(plan["output_path"]):
-                os.remove(plan["output_path"])
-            r = engine.render(exe, plan, holder=holder, log=lambda m: None)
-            if holder.get("cancelled"):
-                return
-            if not r["ok"]:
-                self.bus.preview_failed.emit("미리보기를 만들지 못했습니다.")
-                return
-        self.bus.preview_ready.emit(before["output_path"], after["output_path"])
+        if self.auto_preview.isChecked():
+            self.request_preview()
 
-    def on_preview_ready(self, before, after):
-        self.btn_preview.setEnabled(True)
-        self.player_before.setSource(QUrl.fromLocalFile(before))
-        self.player_after.setSource(QUrl.fromLocalFile(after))
+    def on_prev_ready(self, kind, level, key, path):
+        if kind == "before" and key == self.pv["bkey"]:
+            self._set_player(self.player_before, path)
+        elif kind == "after" and self.pv["akeys"].get(level) == key and level == self.level.value():
+            if self.pv["after_level"] != (level, key):
+                self.pv["after_level"] = (level, key)
+                self.cap_after.setText("보정 후 · {}단계 {}".format(level, LEVELS[level]["name"]))
+                self._set_player(self.player_after, path)
+
+    def _set_player(self, player, path):
+        pos = self.player_before.position() if player is self.player_after else 0
+        player.setSource(QUrl.fromLocalFile(path))
+        player.setProperty("seek_to", pos)
+        if player is self.player_before:
+            player.play()
+            if self.player_after.source().isValid():
+                self.player_after.setPosition(0)
+                self.player_after.play()
         self.btn_play.setEnabled(True)
-        self.preview_status.setText("미리보기 완료 · 같은 3초를 나란히 재생합니다.")
-        QTimer.singleShot(300, self.play_preview)
+        self.btn_play.setText("❚❚ 일시정지")
 
-    def on_preview_failed(self, msg):
-        self.btn_preview.setEnabled(True)
-        self.preview_status.setText(msg)
+    def _on_after_status(self, status):
+        if status == QMediaPlayer.LoadedMedia:
+            self.player_after.setPosition(self.player_before.position() if self.player_before.source().isValid() else 0)
+            if self.player_before.playbackState() != QMediaPlayer.PausedState:
+                self.player_after.play()
 
-    def play_preview(self):
+    def _sync_players(self):
+        a, b = self.player_before, self.player_after
+        if a.playbackState() == QMediaPlayer.PlayingState and b.playbackState() == QMediaPlayer.PlayingState:
+            if abs(a.position() - b.position()) > 120:
+                b.setPosition(a.position())
+
+    def on_prev_state(self, text, ready, busy):
+        self.preview_status.setText(text)
+        cur = self.level.value()
+        chips = []
+        for n in sorted(LEVELS):
+            color = "#2f6fed" if n in ready else "#c3c8d2"
+            weight = "700" if n == cur else "400"
+            chips.append('<span style="color:{};font-weight:{};">{}</span>'.format(color, weight, n))
+        self.level_chips.setText(" ".join(chips))
+
+    def toggle_play(self):
+        playing = self.player_before.playbackState() == QMediaPlayer.PlayingState
         for p in (self.player_before, self.player_after):
-            p.setPosition(0)
-            p.play()
+            if p.source().isValid():
+                p.pause() if playing else p.play()
+        self.btn_play.setText("▶ 재생" if playing else "❚❚ 일시정지")
 
     # ---------- 일괄 보정 ----------
     def start_batch(self):
@@ -561,6 +644,8 @@ class MainWindow(QMainWindow):
                 todo = [p for p in todo if p not in existing]
         if not todo:
             return
+        self.pm.stop()
+        self.preview_status.setText("보정하는 동안 프리뷰는 멈춥니다.")
         self.rendering = True
         self.batch = todo
         self.batch_ok = 0
@@ -631,9 +716,10 @@ class MainWindow(QMainWindow):
                 subprocess.Popen(["xdg-open", self.last_output_dir])
 
     def closeEvent(self, e):
-        for h in (self.render_holder, self.preview_holder):
-            if h:
-                engine.cancel(h)
+        self.pm.stop()
+        if self.render_holder:
+            engine.cancel(self.render_holder)
+        clear_cache()
         super().closeEvent(e)
 
 
