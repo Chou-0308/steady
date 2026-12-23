@@ -50,7 +50,8 @@ def write_original(plan, start_s, seconds, holder):
     """원본 구간을 줄이기만 해서 저장. 엔진으로 만들면 카메라 손떨림 보정까지 풀려 원본보다 더 흔들려 보인다."""
     import cv2
     cap = cv2.VideoCapture(plan["source"])
-    out = None
+    out, done = None, False
+    part = "{}.{}.mp4".format(plan["output_path"], threading.get_ident())  # 다 만든 뒤에만 제 이름으로 바꿈
     try:
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(round(start_s * fps)))
@@ -63,16 +64,21 @@ def write_original(plan, start_s, seconds, holder):
             if not ok:
                 break
             if out is None:
-                out = cv2.VideoWriter(plan["output_path"], cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+                out = cv2.VideoWriter(part, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
                 if not out.isOpened():
                     return False
             out.write(_fit(cv2, frame, w, h))
             n += 1
-        return n > 0
+        done = n > 0
     finally:
         cap.release()
         if out is not None:
             out.release()
+            if done:
+                os.replace(part, plan["output_path"])
+            elif os.path.exists(part):
+                os.remove(part)
+    return done
 
 
 def _fit(cv2, frame, w, h):

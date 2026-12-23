@@ -54,6 +54,7 @@ def _is_video(name):
 
 def probe(path):
     """영상 한 개를 열어 카메라·자이로·셔터 정보를 읽는다."""
+    path = os.path.abspath(path)  # 엔진은 다른 폴더에서 실행되므로 상대 경로를 쓰면 파일을 못 찾음
     info = {"path": path, "name": os.path.basename(path), "camera": None, "model": None,
             "has_gyro": False, "shutter_angle": None, "error": None}
     try:

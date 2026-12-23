@@ -259,7 +259,7 @@ def preflight(plan, duration_s=None):
 _REASONS = [
     (("no space left", "disk full", "enospc"), "저장 공간 부족"),
     (("permission denied", "read-only file system", "operation not permitted"), "저장 폴더에 쓸 권한 없음 → 저장 위치를 바꿔 주세요"),
-    (("no such file or directory",), "파일을 찾을 수 없음 (디스크 연결이 끊겼을 수 있음)"),
+    (("no such file or directory", "doesn't exist"), "파일을 찾을 수 없음 (디스크 연결이 끊겼을 수 있음)"),
     (("moov atom not found", "invalid data found"), "원본 파일이 손상되었거나 복사가 덜 됨"),
     (("out of memory", "cannot allocate memory"), "메모리 부족 → 다른 프로그램을 닫고 다시 시도"),
     (("decoder not found", "unsupported codec", "no decoder"), "지원하지 않는 영상 코덱"),
