@@ -67,7 +67,7 @@ def _pcm(path):
     for tag in (b"twos", b"sowt", b"in24", b"lpcm"):
         i = data.rfind(b"stsd")
         while i >= 0:
-            if data[i + 12:i + 16] == tag:
+            if data[i + 16:i + 20] == tag:
                 return tag.decode()
             i = data.rfind(b"stsd", 0, i)
     return None
