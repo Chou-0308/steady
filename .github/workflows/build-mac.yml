@@ -38,10 +38,9 @@ jobs:
       - name: 앱 만들기
         run: ./build_mac.sh
 
-      - name: 앱 실행 점검 (엔진 포함 여부)
-        run: |
-          test -x "dist/Steady.app/Contents/Resources/Gyroflow.app/Contents/MacOS/gyroflow"
-          "dist/Steady.app/Contents/Resources/Gyroflow.app/Contents/MacOS/gyroflow" --help | head -3 || true
+      - name: 앱 실행 점검 (실제로 영상을 보정해 봄)
+        timeout-minutes: 15
+        run: dist/Steady.app/Contents/MacOS/Steady --selftest tests/shaky_test.mov
 
       - name: 결과물 올리기
         uses: actions/upload-artifact@v4

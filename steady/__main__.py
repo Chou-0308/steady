@@ -11,7 +11,7 @@ import sys
 from . import deps
 deps.activate()
 
-from .plan import LEVELS, find_videos, probe, make_plan
+from .plan import LEVELS, assign_outputs, find_videos, make_plan, probe, quality_text
 from . import engine
 from .pipeline import shot_analysis
 
@@ -72,11 +72,12 @@ def main(argv=None):
             continue
         if plan["mode"] == "optical":
             add_shot_analysis(plan, a.level, say, quiet=a.json)
-        say("   {}x{} → {}x{} · 확대 한계 {}% ({})".format(
-            info["width"], info["height"], plan["out_w"], plan["out_h"], plan["max_zoom"], plan["quality"]))
+        plan["duration_s"] = info.get("duration_s")
+        say("   {}x{} → {}x{}".format(info["width"], info["height"], plan["out_w"], plan["out_h"]))
         for w in plan["warnings"]:
             say("   ※ " + w)
 
+    assign_outputs(plans)
     if a.check:
         if a.json:
             print(json.dumps(plans, ensure_ascii=False, indent=1))
@@ -101,7 +102,11 @@ def main(argv=None):
                 sys.stdout.write("\r   진행: {}/{} 프레임 ({:.0f}%)   ".format(done, total, 100.0 * done / total))
                 sys.stdout.flush()
 
-        r = engine.render(exe, p, on_progress=prog, log=say)
+        zoom = engine.measure_zoom(exe, p)
+        if zoom:
+            p["zoom"] = round(zoom, 3)
+            say("   " + quality_text(p, zoom)[0])
+        r = engine.render(exe, p, on_progress=prog, log=say, duration_s=p["duration_s"])
         p["result"] = r
         if not a.json:
             sys.stdout.write("\n")
@@ -109,7 +114,9 @@ def main(argv=None):
             ok += 1
             say("   완료 ({}초, {}) → {}".format(r["seconds"], r["mode"], p["output_path"]))
         else:
-            say("   실패: 모든 저장 방식에서 실패했습니다.")
+            say("   실패: " + r["reason"])
+            if r.get("log"):
+                say("   자세한 기록: " + r["log"])
     say("\n===== 끝: 성공 {} / 전체 {} =====".format(ok, len(todo)))
     if a.json:
         print(json.dumps(plans, ensure_ascii=False, indent=1))

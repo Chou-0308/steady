@@ -1,7 +1,6 @@
 """Gyroflow 찾기·설치, 렌더링 실행, 저장 방식 자동 전환."""
 import json
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -150,8 +149,8 @@ def ensure_gyroflow(app_dir, log=print):
 
 # ---------- 렌더링 ----------
 def _json5(obj):
-    """Gyroflow 명령줄용: 큰따옴표 대신 작은따옴표를 쓴 JSON (명령줄 따옴표 충돌 방지)."""
-    return json.dumps(obj, ensure_ascii=False).replace('"', "'")
+    """Gyroflow 명령줄용 JSON. 엔진이 작은따옴표를 모두 큰따옴표로 바꿔 읽으므로, 이름에 든 것은 \\u0027로 적는다."""
+    return json.dumps(obj, ensure_ascii=False).replace("'", "\\u0027")
 
 
 def _out_params(plan, mode):
@@ -160,6 +159,8 @@ def _out_params(plan, mode):
          "use_gpu": mode["use_gpu"], "output_path": plan["output_path"].replace("\\", "/")}
     if plan.get("preview"):
         p["audio"] = False
+    elif plan["codec"] != "h264_share":
+        p["audio_codec"] = "Copy"   # 편집용: 원본 음성을 다시 압축하지 않고 그대로 복사
     if plan["codec"] == "prores":
         p.update({"codec": "ProRes", "codec_options": "ProRes 422 HQ"})
     else:
@@ -174,6 +175,32 @@ def _run_once(exe, plan, mode, on_progress, work_dir, holder=None):
             "--preset", _json5(plan["preset"]), "-p", _json5(_out_params(plan, mode))] + mode["extra"]
     if plan["mode"] == "optical":
         args += ["--optical-correction", "100"]
+    return _spawn(exe, args, on_progress, work_dir, holder)
+
+
+def measure_zoom(exe, plan, holder=None):
+    """렌더링 없이 보정만 계산해 클립 전체의 실제 확대율(1.70 = 1.7배)을 구한다. 실패하면 None."""
+    if plan["mode"] != "gyro":
+        return None
+    work = tempfile.mkdtemp(prefix="steady_zoom_")
+    path = os.path.join(work, "zoom.json")
+    fields = {"original": {}, "stabilized": {}, "zooming": {"fovs": True}}
+    try:
+        code, _ = _spawn(exe, [exe, plan["source"], "-f", "--preset", _json5(plan["preset"]),
+                               "--export-metadata", "3:" + path, "--export-metadata-fields", _json5(fields)],
+                         None, work, holder)
+        if code != 0 or not os.path.isfile(path):
+            return None
+        with open(path, encoding="utf-8") as f:
+            fovs = [x["fov_scale"] for x in json.load(f) if x.get("fov_scale")]
+        return 1.0 / min(fovs) if fovs else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _spawn(exe, args, on_progress, work_dir, holder=None):
     env = dict(os.environ)
     if sys.platform.startswith("linux"):
         env.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -188,7 +215,8 @@ def _run_once(exe, plan, mode, on_progress, work_dir, holder=None):
         m = PROGRESS_RE.search(line)
         if m and on_progress:
             on_progress(int(m.group(1)), int(m.group(2)))
-        tail = (tail + [line.rstrip()])[-30:]
+        if line.strip():
+            tail = (tail + [line.rstrip()])[-60:]
     proc.wait()
     return proc.returncode, tail
 
@@ -201,9 +229,85 @@ def cancel(holder):
         p.kill()
 
 
-def render(exe, plan, on_progress=None, log=print, holder=None):
-    """저장 방식을 자동으로 바꿔 가며 렌더링. 성공한 방식은 이 PC에 기억."""
-    os.makedirs(os.path.dirname(plan["output_path"]), exist_ok=True)
+def _estimate_mbps(plan):
+    fhd = plan["out_w"] * plan["out_h"] / (1920.0 * 1080.0)
+    if plan["codec"] == "prores":
+        return 220 * fhd        # ProRes 422 HQ, 30fps 기준
+    return 60 if fhd <= 1 else 150
+
+
+def preflight(plan, duration_s=None):
+    """시작하기 전에 알 수 있는 실패 이유. 문제가 없으면 None."""
+    folder = os.path.dirname(plan["output_path"])
+    if not os.path.isfile(plan["source"]):
+        return "원본 파일을 찾을 수 없음 (외장 디스크나 카드가 연결돼 있는지 확인)"
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with tempfile.TemporaryFile(dir=folder):
+            pass
+    except OSError:
+        return "저장 폴더에 쓸 수 없음 (읽기 전용 디스크이거나 권한 없음) → 저장 위치를 바꿔 주세요: " + folder
+    if duration_s:
+        need = _estimate_mbps(plan) * 1e6 / 8 * duration_s * 1.1
+        free = shutil.disk_usage(folder).free
+        if free < need:
+            return "저장 공간 부족 (약 {:.1f}GB 필요, {:.1f}GB 남음)".format(need / 1e9, free / 1e9)
+    return None
+
+
+# 엔진 출력에 나오는 글자 → 사람이 읽을 이유 (위에서부터 먼저 맞는 것)
+_REASONS = [
+    (("no space left", "disk full", "enospc"), "저장 공간 부족"),
+    (("permission denied", "read-only file system", "operation not permitted"), "저장 폴더에 쓸 권한 없음 → 저장 위치를 바꿔 주세요"),
+    (("no such file or directory",), "파일을 찾을 수 없음 (디스크 연결이 끊겼을 수 있음)"),
+    (("moov atom not found", "invalid data found"), "원본 파일이 손상되었거나 복사가 덜 됨"),
+    (("out of memory", "cannot allocate memory"), "메모리 부족 → 다른 프로그램을 닫고 다시 시도"),
+    (("decoder not found", "unsupported codec", "no decoder"), "지원하지 않는 영상 코덱"),
+    (("encoder not found", "no working encoder", "encoder converter"), "이 컴퓨터에서 고른 저장 형식을 쓸 수 없음 → 다른 저장 형식으로 시도"),
+]
+
+
+def explain_failure(tail, code):
+    text = "\n".join(tail).lower()
+    for keys, why in _REASONS:
+        if any(k in text for k in keys):
+            return why
+    if code is not None and (code < 0 or code > 255):
+        return "보정 엔진이 갑자기 종료됨 (종료 코드 {})".format(code)
+    return "보정 엔진 오류 (종료 코드 {})".format(code)
+
+
+def log_dir():
+    d = os.path.join(config_dir(), "logs")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _write_log(plan, attempts):
+    """실패했을 때 엔진 출력을 남긴다 (문의·원인 확인용)."""
+    path = os.path.join(log_dir(), time.strftime("%Y%m%d_%H%M%S_") + os.path.basename(plan["source"]) + ".txt")
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("원본: {}\n결과: {}\n".format(plan["source"], plan["output_path"]))
+            for a in attempts:
+                f.write("\n=== {} (종료 코드 {})\n{}\n".format(a["mode"], a["exit_code"], "\n".join(a["output"])))
+        return path
+    except OSError:
+        return None
+
+
+def _remove_partial(plan):
+    try:
+        os.remove(plan["output_path"] + ".tmp")
+    except OSError:
+        pass
+
+
+def render(exe, plan, on_progress=None, log=print, holder=None, duration_s=None):
+    """저장 방식을 자동으로 바꿔 가며 렌더링. 성공한 방식은 이 PC에 기억. 실패하면 result['reason']에 이유."""
+    problem = preflight(plan, duration_s)
+    if problem:
+        return {"ok": False, "attempts": [], "seconds": 0.0, "reason": problem}
     settings = load_settings()
     good = settings.get("encode_mode")
     order = list(range(len(ENCODE_MODES)))
@@ -224,7 +328,7 @@ def render(exe, plan, on_progress=None, log=print, holder=None):
             result["cancelled"] = True
             break
         ok = code == 0 and os.path.isfile(plan["output_path"]) and os.path.getsize(plan["output_path"]) > 0
-        result["attempts"].append({"mode": mode["label"], "exit_code": code})
+        result["attempts"].append({"mode": mode["label"], "exit_code": code, "output": tail})
         if ok:
             result.update(ok=True, mode=mode["label"])
             if good != i:
@@ -232,6 +336,11 @@ def render(exe, plan, on_progress=None, log=print, holder=None):
                 save_settings(settings)
             break
         log("  [{}] 실패 (종료 코드 {}) → 다음 방식으로 자동 전환".format(mode["label"], code))
-        result["last_output"] = tail
+    if not result["ok"]:
+        _remove_partial(plan)
+        if not result.get("cancelled"):
+            last = result["attempts"][-1]
+            result["reason"] = explain_failure(last["output"], last["exit_code"])
+            result["log"] = _write_log(plan, result["attempts"])
     result["seconds"] = round(time.time() - start, 1)
     return result
